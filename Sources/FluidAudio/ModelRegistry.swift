@@ -61,6 +61,15 @@ public enum ModelRegistry {
         return url
     }
 
+    /// Construct the endpoint used by Xet to refresh short-lived read credentials.
+    public static func xetReadToken(_ repoPath: String, revision: String = "main") throws -> URL {
+        let urlString = "\(baseURL)/api/models/\(repoPath)/xet-read-token/\(revision)"
+        guard let url = URL(string: urlString) else {
+            throw Error.invalidURL(urlString)
+        }
+        return url
+    }
+
     /// Construct API URL for listing dataset contents
     public static func apiDatasets(_ dataset: String, _ apiPath: String) throws -> URL {
         let urlString = "\(baseURL)/api/datasets/\(dataset)/\(apiPath)"

@@ -99,6 +99,18 @@ final class ModelRegistryTests: XCTestCase {
         XCTAssertEqual(url.absoluteString, expectedPath, "Resolve model URL should use custom registry")
     }
 
+    func testXetReadTokenURLConstruction() throws {
+        let url = try ModelRegistry.xetReadToken(
+            "FluidInference/parakeet-tdt-0.6b-v3-coreml",
+            revision: "main"
+        )
+
+        XCTAssertEqual(
+            url.absoluteString,
+            "https://huggingface.co/api/models/FluidInference/parakeet-tdt-0.6b-v3-coreml/xet-read-token/main"
+        )
+    }
+
     func testAPIDatasetsURLConstruction() throws {
         let dataset = "FluidInference/librispeech"
         let apiPath = "tree/main"

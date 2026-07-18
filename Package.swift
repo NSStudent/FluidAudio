@@ -18,13 +18,16 @@ let package = Package(
             targets: ["FluidAudioCLI"]
         ),
     ],
-    dependencies: [],
+    dependencies: [
+        .package(url: "https://github.com/huggingface/swift-xet", exact: "0.2.3")
+    ],
     targets: [
         .target(
             name: "FluidAudio",
             dependencies: [
                 "FastClusterWrapper",
                 "MachTaskSelfWrapper",
+                .product(name: "Xet", package: "swift-xet"),
             ],
             path: "Sources/FluidAudio"
         ),

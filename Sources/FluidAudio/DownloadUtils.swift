@@ -9,6 +9,14 @@ public class DownloadUtils {
     /// Shared URLSession with registry and proxy configuration
     public static let sharedSession: URLSession = ModelRegistry.configuredSession()
 
+    /// Resolve requests must not follow Hugging Face's compatibility redirect:
+    /// the original 302 response carries the Xet file identifier.
+    private static let xetMetadataSession = URLSession(
+        configuration: sharedSession.configuration,
+        delegate: HuggingFaceRedirectBlocker(),
+        delegateQueue: nil
+    )
+
     /// Offline-only mode. When true, every public download surface
     /// (`fetchWithAuth`, `downloadRepo`, `downloadSubdirectory`,
     /// `fetchHuggingFaceFile`) and the `loadModels` retry-with-redownload
@@ -394,7 +402,7 @@ public class DownloadUtils {
         }
 
         // Get all files recursively using HuggingFace API
-        var filesToDownload: [(path: String, size: Int)] = []
+        var filesToDownload: [HuggingFaceRemoteFile] = []
 
         func listDirectory(path: String) async throws {
             let apiPath = path.isEmpty ? "tree/main" : "tree/main/\(path)"
@@ -454,7 +462,13 @@ public class DownloadUtils {
                     }
                     if shouldInclude {
                         let fileSize = item["size"] as? Int ?? -1
-                        filesToDownload.append((path: itemPath, size: fileSize))
+                        filesToDownload.append(
+                            HuggingFaceRemoteFile(
+                                path: itemPath,
+                                size: fileSize,
+                                xetHash: item["xetHash"] as? String
+                            )
+                        )
                     }
                 }
             }
@@ -487,7 +501,13 @@ public class DownloadUtils {
                     names.contains((itemPath as NSString).lastPathComponent)
                 else { continue }
                 let fileSize = item["size"] as? Int ?? -1
-                filesToDownload.append((path: itemPath, size: fileSize))
+                filesToDownload.append(
+                    HuggingFaceRemoteFile(
+                        path: itemPath,
+                        size: fileSize,
+                        xetHash: item["xetHash"] as? String
+                    )
+                )
             }
         }
 
@@ -521,89 +541,127 @@ public class DownloadUtils {
         let totalBytes: Int64 = filesToDownload.reduce(0) { $0 + Int64(max(0, $1.size)) }
         var completedBytes: Int64 = 0
 
+        var xetSession: HuggingFaceXetSession?
+
         // Download each file
-        for (index, file) in filesToDownload.enumerated() {
-            // Strip subPath prefix when saving locally
-            var localPath = file.path
-            if let sub = subPath, file.path.hasPrefix("\(sub)/") {
-                localPath = String(file.path.dropFirst(sub.count + 1))
-            }
-            let destPath = repoPath.appendingPathComponent(localPath)
-
-            // Skip if already exists
-            if FileManager.default.fileExists(atPath: destPath.path) {
-                completedBytes += Int64(max(0, file.size))
-                continue
-            }
-
-            // Create parent directory, removing any conflicting files in the path
-            let parentDir = destPath.deletingLastPathComponent()
-            try createDirectoryRobustly(at: parentDir)
-
-            // HuggingFace returns 500 for 0-byte files — create empty file locally
-            if file.size == 0 {
-                FileManager.default.createFile(atPath: destPath.path, contents: Data())
-                continue
-            }
-
-            // Download file (use original path for HuggingFace URL)
-            let encodedFilePath =
-                file.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? file.path
-            let fileURL = try ModelRegistry.resolveModel(repo.remotePath, encodedFilePath)
-            let request = authorizedRequest(url: fileURL)
-
-            // Download with bounded retry on transient failures. A single TLS or
-            // timeout blip on one of many repo files must not abort the whole
-            // download — the per-file retry absorbs intermittent CDN errors so
-            // the caller doesn't have to restart from zero. See
-            // downloadFileWithRetry for the transient-vs-permanent classification.
-            let onProgress: (@Sendable (Int64, Int64) -> Void)?
-            if let handler = progressHandler {
-                let baseBytes = completedBytes
-                let fileCount = filesToDownload.count
-                let totalBytesSnapshot = totalBytes
-                let fileIndex = index
-                onProgress = { bytesWritten, _ in
-                    guard totalBytesSnapshot > 0 else { return }
-                    let current = baseBytes + bytesWritten
-                    // Download phase occupies 0.0–0.5 of the overall range.
-                    let fraction = 0.5 * Double(current) / Double(totalBytesSnapshot)
-                    handler(
-                        DownloadProgress(
-                            fractionCompleted: min(fraction, 0.5),
-                            phase: .downloading(completedFiles: fileIndex, totalFiles: fileCount)
-                        ))
+        do {
+            for (index, file) in filesToDownload.enumerated() {
+                try Task.checkCancellation()
+                // Strip subPath prefix when saving locally
+                var localPath = file.path
+                if let sub = subPath, file.path.hasPrefix("\(sub)/") {
+                    localPath = String(file.path.dropFirst(sub.count + 1))
                 }
-            } else {
-                onProgress = nil
+                let destPath = repoPath.appendingPathComponent(localPath)
+
+                // Skip if already exists
+                if FileManager.default.fileExists(atPath: destPath.path) {
+                    completedBytes += Int64(max(0, file.size))
+                    continue
+                }
+
+                // Create parent directory, removing any conflicting files in the path
+                let parentDir = destPath.deletingLastPathComponent()
+                try createDirectoryRobustly(at: parentDir)
+
+                // HuggingFace returns 500 for 0-byte files — create empty file locally
+                if file.size == 0 {
+                    FileManager.default.createFile(atPath: destPath.path, contents: Data())
+                    continue
+                }
+
+                // Download file (use original path for HuggingFace URL)
+                let encodedFilePath =
+                    file.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? file.path
+                let fileURL = try ModelRegistry.resolveModel(repo.remotePath, encodedFilePath)
+                let request = authorizedRequest(url: fileURL)
+
+                var remoteFile = file
+                if remoteFile.xetHash == nil,
+                    let discoveredHash = try? await discoverXetHash(using: request)
+                {
+                    remoteFile = HuggingFaceRemoteFile(
+                        path: file.path,
+                        size: file.size,
+                        xetHash: discoveredHash
+                    )
+                }
+                if remoteFile.xetHash != nil, xetSession == nil {
+                    xetSession = HuggingFaceXetSession(
+                        refreshURL: try ModelRegistry.xetReadToken(repo.remotePath),
+                        hubToken: huggingFaceToken
+                    )
+                }
+
+                // Download with bounded retry on transient failures. A single TLS or
+                // timeout blip on one of many repo files must not abort the whole
+                // download — the per-file retry absorbs intermittent CDN errors so
+                // the caller doesn't have to restart from zero. See
+                // downloadFileWithRetry for the transient-vs-permanent classification.
+                let onProgress: (@Sendable (Int64, Int64) -> Void)?
+                if let handler = progressHandler {
+                    let baseBytes = completedBytes
+                    let fileCount = filesToDownload.count
+                    let totalBytesSnapshot = totalBytes
+                    let fileIndex = index
+                    onProgress = { bytesWritten, _ in
+                        guard totalBytesSnapshot > 0 else { return }
+                        let current = baseBytes + bytesWritten
+                        // Download phase occupies 0.0–0.5 of the overall range.
+                        let fraction = 0.5 * Double(current) / Double(totalBytesSnapshot)
+                        handler(
+                            DownloadProgress(
+                                fractionCompleted: min(fraction, 0.5),
+                                phase: .downloading(completedFiles: fileIndex, totalFiles: fileCount)
+                            ))
+                    }
+                } else {
+                    onProgress = nil
+                }
+
+                let xetDownload: HuggingFaceFileTransfer.XetDownload?
+                if let xetSession {
+                    xetDownload = { fileID, destination in
+                        try await xetSession.download(fileID: fileID, to: destination)
+                    }
+                } else {
+                    xetDownload = nil
+                }
+                let legacyDownload: HuggingFaceFileTransfer.LegacyDownload = {
+                    try await downloadFileWithRetry(
+                        request: request,
+                        path: file.path,
+                        onProgress: onProgress
+                    )
+                }
+                let transfer = HuggingFaceFileTransfer(
+                    xetDownload: xetDownload,
+                    legacyDownload: legacyDownload
+                )
+                let method = try await transfer.transfer(file: remoteFile, to: destPath)
+                if method == .urlSessionFallback {
+                    logger.warning("Xet transfer failed for \(file.path); URLSession fallback succeeded")
+                }
+
+                completedBytes += Int64(max(0, file.size))
+
+                if (index + 1) % 10 == 0 || index == filesToDownload.count - 1 {
+                    logger.info("Downloaded \(index + 1)/\(filesToDownload.count) files")
+                }
+
+                progressHandler?(
+                    DownloadProgress(
+                        fractionCompleted: totalBytes > 0
+                            ? 0.5 * Double(completedBytes) / Double(totalBytes)
+                            : 0.5 * Double(index + 1) / Double(filesToDownload.count),
+                        phase: .downloading(completedFiles: index + 1, totalFiles: filesToDownload.count)
+                    ))
             }
-
-            let tempFileURL = try await downloadFileWithRetry(
-                request: request,
-                path: file.path,
-                onProgress: onProgress
-            )
-
-            // Move downloaded file to destination
-            if FileManager.default.fileExists(atPath: destPath.path) {
-                try? FileManager.default.removeItem(at: destPath)
-            }
-            try FileManager.default.moveItem(at: tempFileURL, to: destPath)
-
-            completedBytes += Int64(max(0, file.size))
-
-            if (index + 1) % 10 == 0 || index == filesToDownload.count - 1 {
-                logger.info("Downloaded \(index + 1)/\(filesToDownload.count) files")
-            }
-
-            progressHandler?(
-                DownloadProgress(
-                    fractionCompleted: totalBytes > 0
-                        ? 0.5 * Double(completedBytes) / Double(totalBytes)
-                        : 0.5 * Double(index + 1) / Double(filesToDownload.count),
-                    phase: .downloading(completedFiles: index + 1, totalFiles: filesToDownload.count)
-                ))
+        } catch {
+            await xetSession?.shutdown()
+            throw error
         }
+        await xetSession?.shutdown()
 
         // Verify required models are present
         for model in requiredModels {
@@ -617,6 +675,18 @@ public class DownloadUtils {
     }
 
     // MARK: - Helper Functions
+
+    /// Discover the Xet file identifier advertised by a resolve response.
+    /// Hugging Face returns it on the un-followed 302 compatibility redirect.
+    static func discoverXetHash(using request: URLRequest) async throws -> String? {
+        try Task.checkCancellation()
+        var resolveRequest = request
+        resolveRequest.httpMethod = "GET"
+        let (_, response) = try await xetMetadataSession.data(for: resolveRequest)
+        try Task.checkCancellation()
+        guard let httpResponse = response as? HTTPURLResponse else { return nil }
+        return httpResponse.value(forHTTPHeaderField: "X-Xet-Hash")
+    }
 
     /// Robustly create a directory, removing any conflicting files in the path.
     ///
@@ -721,6 +791,7 @@ public class DownloadUtils {
         var lastError: Error?
 
         for attempt in 1...maxAttempts {
+            try Task.checkCancellation()
             do {
                 let tempURL: URL
                 let httpResponse: HTTPURLResponse
@@ -819,7 +890,7 @@ public class DownloadUtils {
     ) async throws {
         try ensureOnlineAllowed("downloadSubdirectory(\(repo.folderName)/\(subdirectory))")
         progressHandler?(DownloadProgress(fractionCompleted: 0.0, phase: .listing))
-        var filesToDownload: [(path: String, size: Int)] = []
+        var filesToDownload: [HuggingFaceRemoteFile] = []
 
         func listFiles(at path: String) async throws {
             let dirURL = try ModelRegistry.apiModels(repo.remotePath, "tree/main/\(path)")
@@ -851,7 +922,13 @@ public class DownloadUtils {
                     try await listFiles(at: itemPath)
                 } else if itemType == "file" {
                     let fileSize = item["size"] as? Int ?? -1
-                    filesToDownload.append((path: itemPath, size: fileSize))
+                    filesToDownload.append(
+                        HuggingFaceRemoteFile(
+                            path: itemPath,
+                            size: fileSize,
+                            xetHash: item["xetHash"] as? String
+                        )
+                    )
                 }
             }
         }
@@ -864,74 +941,101 @@ public class DownloadUtils {
                 fractionCompleted: totalFiles == 0 ? 1.0 : 0.0,
                 phase: .downloading(completedFiles: 0, totalFiles: totalFiles)))
 
-        for (index, file) in filesToDownload.enumerated() {
-            let destPath = repoDirectory.appendingPathComponent(file.path)
+        var xetSession: HuggingFaceXetSession?
 
-            if FileManager.default.fileExists(atPath: destPath.path) {
+        do {
+            for (index, file) in filesToDownload.enumerated() {
+                try Task.checkCancellation()
+                let destPath = repoDirectory.appendingPathComponent(file.path)
+
+                if FileManager.default.fileExists(atPath: destPath.path) {
+                    progressHandler?(
+                        DownloadProgress(
+                            fractionCompleted: Double(index + 1) / Double(totalFiles),
+                            phase: .downloading(
+                                completedFiles: index + 1, totalFiles: totalFiles)))
+                    continue
+                }
+
+                try FileManager.default.createDirectory(
+                    at: destPath.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+
+                if file.size == 0 {
+                    FileManager.default.createFile(atPath: destPath.path, contents: Data())
+                    progressHandler?(
+                        DownloadProgress(
+                            fractionCompleted: Double(index + 1) / Double(totalFiles),
+                            phase: .downloading(
+                                completedFiles: index + 1, totalFiles: totalFiles)))
+                    if (index + 1) % 5 == 0 || index == totalFiles - 1 {
+                        logger.info("Downloaded \(index + 1)/\(totalFiles) \(subdirectory) files")
+                    }
+                    continue
+                }
+
+                let encodedPath =
+                    file.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? file.path
+                let fileURL = try ModelRegistry.resolveModel(repo.remotePath, encodedPath)
+                let request = authorizedRequest(url: fileURL)
+
+                var remoteFile = file
+                if remoteFile.xetHash == nil,
+                    let discoveredHash = try? await discoverXetHash(using: request)
+                {
+                    remoteFile = HuggingFaceRemoteFile(
+                        path: file.path,
+                        size: file.size,
+                        xetHash: discoveredHash
+                    )
+                }
+                if remoteFile.xetHash != nil, xetSession == nil {
+                    xetSession = HuggingFaceXetSession(
+                        refreshURL: try ModelRegistry.xetReadToken(repo.remotePath),
+                        hubToken: huggingFaceToken
+                    )
+                }
+
+                let xetDownload: HuggingFaceFileTransfer.XetDownload?
+                if let xetSession {
+                    xetDownload = { fileID, destination in
+                        try await xetSession.download(fileID: fileID, to: destination)
+                    }
+                } else {
+                    xetDownload = nil
+                }
+                let legacyDownload: HuggingFaceFileTransfer.LegacyDownload = {
+                    try await downloadFileWithRetry(
+                        request: request,
+                        path: file.path,
+                        onProgress: nil
+                    )
+                }
+                let transfer = HuggingFaceFileTransfer(
+                    xetDownload: xetDownload,
+                    legacyDownload: legacyDownload
+                )
+                let method = try await transfer.transfer(file: remoteFile, to: destPath)
+                if method == .urlSessionFallback {
+                    logger.warning("Xet transfer failed for \(file.path); URLSession fallback succeeded")
+                }
+
                 progressHandler?(
                     DownloadProgress(
                         fractionCompleted: Double(index + 1) / Double(totalFiles),
                         phase: .downloading(
                             completedFiles: index + 1, totalFiles: totalFiles)))
-                continue
-            }
 
-            try FileManager.default.createDirectory(
-                at: destPath.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-
-            if file.size == 0 {
-                FileManager.default.createFile(atPath: destPath.path, contents: Data())
-                progressHandler?(
-                    DownloadProgress(
-                        fractionCompleted: Double(index + 1) / Double(totalFiles),
-                        phase: .downloading(
-                            completedFiles: index + 1, totalFiles: totalFiles)))
                 if (index + 1) % 5 == 0 || index == totalFiles - 1 {
                     logger.info("Downloaded \(index + 1)/\(totalFiles) \(subdirectory) files")
                 }
-                continue
             }
-
-            let encodedPath =
-                file.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? file.path
-            let fileURL = try ModelRegistry.resolveModel(repo.remotePath, encodedPath)
-            let request = authorizedRequest(url: fileURL)
-
-            let (tempURL, response) = try await sharedSession.download(for: request)
-            guard let httpResponse = response as? HTTPURLResponse else {
-                throw HuggingFaceDownloadError.invalidResponse
-            }
-
-            if httpResponse.statusCode == 429 || httpResponse.statusCode == 503 {
-                throw HuggingFaceDownloadError.rateLimited(
-                    statusCode: httpResponse.statusCode,
-                    message: "Rate limited while downloading \(file.path)")
-            }
-
-            guard (200..<300).contains(httpResponse.statusCode) else {
-                throw HuggingFaceDownloadError.downloadFailed(
-                    path: file.path,
-                    underlying: NSError(domain: "HTTP", code: httpResponse.statusCode)
-                )
-            }
-
-            if FileManager.default.fileExists(atPath: destPath.path) {
-                try? FileManager.default.removeItem(at: destPath)
-            }
-            try FileManager.default.moveItem(at: tempURL, to: destPath)
-
-            progressHandler?(
-                DownloadProgress(
-                    fractionCompleted: Double(index + 1) / Double(totalFiles),
-                    phase: .downloading(
-                        completedFiles: index + 1, totalFiles: totalFiles)))
-
-            if (index + 1) % 5 == 0 || index == totalFiles - 1 {
-                logger.info("Downloaded \(index + 1)/\(totalFiles) \(subdirectory) files")
-            }
+        } catch {
+            await xetSession?.shutdown()
+            throw error
         }
+        await xetSession?.shutdown()
 
         logger.info("Downloaded \(subdirectory) from \(repo.folderName)")
     }
